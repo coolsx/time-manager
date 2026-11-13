@@ -1,86 +1,196 @@
-const { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, Notification, screen } = require('electron')
+const { app, BrowserWindow, ipcMain, Menu, nativeImage, Tray } = require('electron')
+const Store = require('electron-store')
 const path = require('path')
-const { exec } = require('child_process')
+const os = require('os')
+const { execFile } = require('child_process')
+const { addCustomPreset, getOpenAtLogin, removeCustomPreset, sanitizeCustomPresets } = require('./app-settings')
+const { ShutdownService } = require('./shutdown-service')
 
 const isDev = !app.isPackaged
+const isBackgroundLaunch = process.argv.includes('--background')
+const canControlWindowsShutdown = app.isPackaged && process.platform === 'win32'
 
 let mainWindow = null
-let miniWindow = null
 let tray = null
-let lastTimerState = null
+let settingsStore = null
+let shutdownService = null
+let stateBroadcastTimer = null
 
 const gotLock = app.requestSingleInstanceLock()
-if (!gotLock) {
-  app.quit()
-}
-
-app.on('second-instance', () => {
-  if (mainWindow) {
-    if (mainWindow.isMinimized()) mainWindow.restore()
-    mainWindow.show()
-    mainWindow.focus()
-  }
-})
+if (!gotLock) app.quit()
 
 function createAppIcon(size) {
   const buffer = Buffer.alloc(size * size * 4)
-  const cx = size / 2, cy = size / 2
+  const centerX = size / 2
+  const centerY = size / 2
   const half = size / 2 - Math.max(1, Math.round(size * 0.03))
-  const cornerR = Math.round(size * 0.22)
-
-  const outerR = size * 0.29, innerR = size * 0.12
+  const cornerRadius = Math.round(size * 0.22)
+  const outerRadius = size * 0.29
+  const innerRadius = size * 0.12
   const star = []
-  for (let i = 0; i < 5; i++) {
-    const oa = -Math.PI / 2 + i * 2 * Math.PI / 5
-    const ia = oa + Math.PI / 5
-    star.push([cx + outerR * Math.cos(oa), cy + outerR * Math.sin(oa)])
-    star.push([cx + innerR * Math.cos(ia), cy + innerR * Math.sin(ia)])
+
+  for (let index = 0; index < 5; index++) {
+    const outerAngle = -Math.PI / 2 + index * 2 * Math.PI / 5
+    const innerAngle = outerAngle + Math.PI / 5
+    star.push([centerX + outerRadius * Math.cos(outerAngle), centerY + outerRadius * Math.sin(outerAngle)])
+    star.push([centerX + innerRadius * Math.cos(innerAngle), centerY + innerRadius * Math.sin(innerAngle)])
   }
 
-  function inStar(px, py) {
+  function isInsideStar(pixelX, pixelY) {
     let inside = false
-    for (let i = 0, j = star.length - 1; i < star.length; j = i++) {
-      const [xi, yi] = star[i], [xj, yj] = star[j]
-      if ((yi > py) !== (yj > py) && px < (xj - xi) * (py - yi) / (yj - yi) + xi) inside = !inside
+    for (let index = 0, previous = star.length - 1; index < star.length; previous = index++) {
+      const [currentX, currentY] = star[index]
+      const [previousX, previousY] = star[previous]
+      if ((currentY > pixelY) !== (previousY > pixelY) && pixelX < (previousX - currentX) * (pixelY - currentY) / (previousY - currentY) + currentX) inside = !inside
     }
     return inside
   }
 
-  function rectDist(px, py) {
-    const dx = Math.abs(px - cx), dy = Math.abs(py - cy)
-    if (dx <= half - cornerR && dy <= half) return -(half - dy)
-    if (dy <= half - cornerR && dx <= half) return -(half - dx)
-    if (dx > half - cornerR && dy > half - cornerR)
-      return Math.sqrt((dx - half + cornerR) ** 2 + (dy - half + cornerR) ** 2) - cornerR
-    return Math.max(dx - half, dy - half)
+  function roundedRectDistance(pixelX, pixelY) {
+    const distanceX = Math.abs(pixelX - centerX)
+    const distanceY = Math.abs(pixelY - centerY)
+    if (distanceX <= half - cornerRadius && distanceY <= half) return -(half - distanceY)
+    if (distanceY <= half - cornerRadius && distanceX <= half) return -(half - distanceX)
+    if (distanceX > half - cornerRadius && distanceY > half - cornerRadius) {
+      return Math.sqrt((distanceX - half + cornerRadius) ** 2 + (distanceY - half + cornerRadius) ** 2) - cornerRadius
+    }
+    return Math.max(distanceX - half, distanceY - half)
   }
 
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const idx = (y * size + x) * 4
-      const d = rectDist(x, y)
-      if (d < 1) {
-        const a = d < 0 ? 255 : Math.round(255 * (1 - d))
-        if (inStar(x, y)) { buffer[idx] = 255; buffer[idx + 1] = 255; buffer[idx + 2] = 255 }
-        else { buffer[idx] = 0x06; buffer[idx + 1] = 0xB6; buffer[idx + 2] = 0xA4 }
-        buffer[idx + 3] = a
+  for (let pixelY = 0; pixelY < size; pixelY++) {
+    for (let pixelX = 0; pixelX < size; pixelX++) {
+      const bufferIndex = (pixelY * size + pixelX) * 4
+      const distance = roundedRectDistance(pixelX, pixelY)
+      if (distance >= 1) continue
+
+      const alpha = distance < 0 ? 255 : Math.round(255 * (1 - distance))
+      if (isInsideStar(pixelX, pixelY)) {
+        buffer[bufferIndex] = 255
+        buffer[bufferIndex + 1] = 255
+        buffer[bufferIndex + 2] = 255
+      } else {
+        buffer[bufferIndex] = 0x06
+        buffer[bufferIndex + 1] = 0xB6
+        buffer[bufferIndex + 2] = 0xA4
       }
+      buffer[bufferIndex + 3] = alpha
     }
   }
 
   return nativeImage.createFromBuffer(buffer, { width: size, height: size })
 }
 
-function createMainWindow() {
+function executeShutdownCommand(file, args) {
+  if (!canControlWindowsShutdown) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    execFile(file, args, { windowsHide: true }, (error) => {
+      if (error) reject(error)
+      else resolve()
+    })
+  })
+}
+
+function getCustomPresets() {
+  const presets = sanitizeCustomPresets(settingsStore.get('customPresets', []))
+  settingsStore.set('customPresets', presets)
+  return presets
+}
+
+function getSystemBootMarker() {
+  return Math.round((Date.now() - os.uptime() * 1000) / 60_000) * 60_000
+}
+
+function loadInitialShutdownState() {
+  const saved = settingsStore.get('shutdownPlan')
+  if (!saved || Math.abs(saved.systemBootAt - getSystemBootMarker()) > 5 * 60_000) return null
+  return saved.state
+}
+
+function persistShutdownState(state) {
+  settingsStore.set('shutdownPlan', {
+    systemBootAt: getSystemBootMarker(),
+    state: {
+      active: state.active,
+      durationMinutes: state.durationMinutes,
+      deadlineAt: state.deadlineAt
+    }
+  })
+}
+
+function getLoginItemOptions() {
+  return { path: process.execPath, args: ['--background'] }
+}
+
+function readOpenAtLogin() {
+  if (!app.isPackaged || process.platform !== 'win32') return getOpenAtLogin(settingsStore)
+  const actual = app.getLoginItemSettings(getLoginItemOptions())
+  return actual.openAtLogin && actual.executableWillLaunchAtLogin
+}
+
+function applyOpenAtLogin(enabled) {
+  const value = enabled === true
+  if (app.isPackaged && process.platform === 'win32') {
+    const options = getLoginItemOptions()
+    app.setLoginItemSettings({ ...options, openAtLogin: value })
+    const actual = readOpenAtLogin()
+    settingsStore.set('openAtLogin', actual)
+    if (actual !== value) throw new Error('无法更新 Windows 开机自启状态')
+    return actual
+  }
+  settingsStore.set('openAtLogin', value)
+  return value
+}
+
+function initializeOpenAtLogin() {
+  if (!settingsStore.has('openAtLogin')) return applyOpenAtLogin(true)
+  const actual = readOpenAtLogin()
+  settingsStore.set('openAtLogin', actual)
+  return actual
+}
+
+function getAppState() {
+  const shutdown = shutdownService.getState()
+  persistShutdownState(shutdown)
+  return {
+    shutdown,
+    openAtLogin: readOpenAtLogin(),
+    customPresets: getCustomPresets(),
+    dryRun: !canControlWindowsShutdown
+  }
+}
+
+function sendShutdownState() {
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) return
+  mainWindow.webContents.send('shutdown-state-changed', shutdownService.getState())
+}
+
+function showMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createMainWindow(true)
+    return
+  }
+  mainWindow.setSkipTaskbar(false)
+  mainWindow.show()
+  mainWindow.focus()
+}
+
+function hideMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  mainWindow.hide()
+  mainWindow.setSkipTaskbar(true)
+}
+
+function createMainWindow(showWhenReady) {
   mainWindow = new BrowserWindow({
-    width: 380,
-    height: 820,
+    width: 390,
+    height: 700,
+    show: false,
     icon: createAppIcon(256),
     frame: false,
     transparent: true,
     resizable: false,
-    alwaysOnTop: true,
-    skipTaskbar: false,
+    alwaysOnTop: false,
+    skipTaskbar: !showWhenReady,
     hasShadow: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -90,145 +200,121 @@ function createMainWindow() {
     }
   })
 
-  if (isDev) {
-    mainWindow.loadURL('http://localhost:5173/')
-  } else {
-    mainWindow.loadFile(path.join(__dirname, '../dist/index.html'))
-  }
+  if (isDev) mainWindow.loadURL('http://127.0.0.1:5173/')
+  else mainWindow.loadFile(path.join(__dirname, '../dist/index.html'))
 
+  mainWindow.once('ready-to-show', () => {
+    if (showWhenReady) showMainWindow()
+  })
+  mainWindow.on('close', (event) => {
+    if (!app.isQuitting) {
+      event.preventDefault()
+      hideMainWindow()
+    }
+  })
   mainWindow.on('closed', () => { mainWindow = null })
 }
 
-function createMiniWindow() {
-  const { width: screenW } = screen.getPrimaryDisplay().workAreaSize
-  miniWindow = new BrowserWindow({
-    width: 100,
-    height: 100,
-    x: screenW - 120,
-    y: 100,
-    frame: false,
-    transparent: true,
-    resizable: false,
-    alwaysOnTop: true,
-    skipTaskbar: true,
-    hasShadow: false,
-    webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
-      contextIsolation: true,
-      nodeIntegration: false
-    }
-  })
-
-  if (isDev) {
-    miniWindow.loadURL('http://localhost:5173/mini.html')
-  } else {
-    miniWindow.loadFile(path.join(__dirname, '../dist/mini.html'))
-  }
-
-  miniWindow.webContents.once('did-finish-load', () => {
-    if (lastTimerState) {
-      miniWindow.webContents.send('timer-state-sync', lastTimerState)
-    }
-  })
-
-  miniWindow.hide()
-  miniWindow.on('closed', () => { miniWindow = null })
-}
-
 function createTray() {
-  const icon = createAppIcon(32)
-  tray = new Tray(icon)
-  const contextMenu = Menu.buildFromTemplate([
-    { label: '显示主窗口', click: () => switchToMain() },
-    { label: '显示悬浮球', click: () => switchToMini() },
+  tray = new Tray(createAppIcon(32))
+  tray.setToolTip('自动关机')
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: '打开设置', click: showMainWindow },
     { type: 'separator' },
     { label: '退出', click: () => app.quit() }
-  ])
-  tray.setToolTip('时间管理')
-  tray.setContextMenu(contextMenu)
-  tray.on('click', () => switchToMain())
+  ]))
+  tray.on('click', showMainWindow)
 }
 
-function switchToMini() {
-  if (mainWindow) mainWindow.hide()
-  if (!miniWindow || miniWindow.isDestroyed()) {
-    createMiniWindow()
-    miniWindow.webContents.once('did-finish-load', () => miniWindow.show())
-  } else {
-    miniWindow.show()
+function registerIpcHandlers() {
+  ipcMain.handle('get-app-state', () => getAppState())
+
+  ipcMain.handle('schedule-shutdown', async (_, minutes) => {
+    try {
+      const state = await shutdownService.schedule(minutes)
+      persistShutdownState(state)
+      sendShutdownState()
+      return { ok: true, state }
+    } catch (error) {
+      const state = shutdownService.getState()
+      persistShutdownState(state)
+      return { ok: false, error: error.message, state }
+    }
+  })
+
+  ipcMain.handle('cancel-shutdown', async () => {
+    try {
+      const state = await shutdownService.cancel()
+      persistShutdownState(state)
+      sendShutdownState()
+      return { ok: true, state }
+    } catch (error) {
+      const state = shutdownService.getState()
+      persistShutdownState(state)
+      return { ok: false, error: error.message, state }
+    }
+  })
+
+  ipcMain.handle('set-open-at-login', (_, enabled) => {
+    try {
+      return { ok: true, openAtLogin: applyOpenAtLogin(enabled) }
+    } catch (error) {
+      return { ok: false, error: error.message, openAtLogin: readOpenAtLogin() }
+    }
+  })
+
+  ipcMain.handle('add-custom-preset', (_, minutes) => {
+    try {
+      const customPresets = addCustomPreset(getCustomPresets(), minutes)
+      settingsStore.set('customPresets', customPresets)
+      return { ok: true, customPresets }
+    } catch (error) {
+      return { ok: false, error: error.message, customPresets: getCustomPresets() }
+    }
+  })
+
+  ipcMain.handle('remove-custom-preset', (_, minutes) => {
+    const customPresets = removeCustomPreset(getCustomPresets(), minutes)
+    settingsStore.set('customPresets', customPresets)
+    return { ok: true, customPresets }
+  })
+
+  ipcMain.on('close-window', hideMainWindow)
+}
+
+app.on('second-instance', (_, commandLine) => {
+  if (!commandLine.includes('--background')) showMainWindow()
+})
+app.on('before-quit', () => { app.isQuitting = true })
+app.on('window-all-closed', () => {})
+app.on('activate', showMainWindow)
+
+app.whenReady().then(async () => {
+  settingsStore = new Store({ name: 'settings' })
+  shutdownService = new ShutdownService({ execute: executeShutdownCommand, initialState: loadInitialShutdownState(), isNoPlanError: (error) => error.code === 1116 })
+  try {
+    initializeOpenAtLogin()
+  } catch (error) {
+    console.error('开机自启状态初始化失败:', error)
   }
-}
-
-function switchToMain() {
-  if (miniWindow && !miniWindow.isDestroyed()) miniWindow.hide()
-  if (!mainWindow) createMainWindow()
-  else {
-    mainWindow.show()
-    mainWindow.focus()
-  }
-}
-
-app.whenReady().then(() => {
-  createMainWindow()
-  createMiniWindow()
+  registerIpcHandlers()
+  createMainWindow(!isBackgroundLaunch)
   createTray()
-})
 
-app.on('window-all-closed', (e) => {
-  e.preventDefault()
-})
-
-app.on('activate', () => {
-  if (!mainWindow) createMainWindow()
-})
-
-ipcMain.handle('set-always-on-top', (_, val) => {
-  if (mainWindow) mainWindow.setAlwaysOnTop(val)
-  return val
-})
-
-ipcMain.on('switch-to-mini', () => switchToMini())
-
-ipcMain.on('switch-to-main', () => switchToMain())
-
-ipcMain.on('move-mini-window', (_, { dx, dy }) => {
-  if (miniWindow && !miniWindow.isDestroyed()) {
-    const [x, y] = miniWindow.getPosition()
-    miniWindow.setPosition(x + dx, y + dy)
+  stateBroadcastTimer = setInterval(sendShutdownState, 1000)
+  if (isBackgroundLaunch) {
+    const result = await shutdownService.schedule(60).catch((error) => {
+      console.error('开机自启关机计划设置失败:', error)
+      return null
+    })
+    if (result) {
+      persistShutdownState(result)
+      sendShutdownState()
+    }
   }
 })
 
-ipcMain.on('close-window', () => {
-  if (mainWindow) mainWindow.hide()
-})
-
-ipcMain.handle('schedule-shutdown', (_, seconds) => {
-  exec(`shutdown /s /t ${seconds}`, (err) => {
-    if (err) console.error('Shutdown command failed:', err)
-  })
-  return true
-})
-
-ipcMain.handle('cancel-shutdown', () => {
-  exec('shutdown /a', (err) => {
-    if (err) console.error('Cancel shutdown failed:', err)
-  })
-  return true
-})
-
-ipcMain.on('show-notification', (_, { title, body }) => {
-  new Notification({ title, body }).show()
-})
-
-ipcMain.on('timer-state-update', (_, state) => {
-  lastTimerState = state
-  if (miniWindow && !miniWindow.isDestroyed()) {
-    miniWindow.webContents.send('timer-state-sync', state)
-  }
-})
-
-ipcMain.on('mini-action', (_, action) => {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('mini-action', action)
-  }
+app.on('will-quit', () => {
+  if (stateBroadcastTimer) clearInterval(stateBroadcastTimer)
+  if (settingsStore && shutdownService) persistShutdownState(shutdownService.getState())
 })

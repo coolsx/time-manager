@@ -1,18 +1,18 @@
 {
-  "name": "time-manager",
+  "name": "auto-shutdown",
   "version": "1.0.0",
-  "description": "时间管理 - 桌面倒计时专注软件",
+  "description": "Windows 静默开机倒计时关机工具",
   "main": "electron/main.js",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "electron:dev": "concurrently \"vite\" \"wait-on http://localhost:5173 && electron .\"",
+    "electron:dev": "concurrently \"vite --host 127.0.0.1\" \"wait-on http://127.0.0.1:5173 && electron .\"",
     "electron:build": "vite build && electron-builder",
     "preview": "vite preview"
   },
   "build": {
-    "appId": "com.timemanager.app",
-    "productName": "时间管理",
+    "appId": "com.autoshutdown.app",
+    "productName": "自动关机",
     "directories": {
       "output": "release"
     },
@@ -26,7 +26,7 @@
       "perMachine": false,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "时间管理"
+      "shortcutName": "自动关机"
     },
     "files": [
       "dist/**/*",
@@ -37,8 +37,7 @@
   "dependencies": {
     "electron-store": "^8.2.0",
     "pinia": "^3.0.4",
-    "vue": "^3.5.39",
-    "vue-router": "^4.6.4"
+    "vue": "^3.5.39"
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "^6.0.7",

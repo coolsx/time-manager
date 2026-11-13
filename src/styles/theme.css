@@ -2,6 +2,8 @@
   --bg: #FBFFFE;
   --ink: #12302A;
   --accent: #06B6A4;
+  --accent-dark: #078B7E;
+  --accent-soft: rgba(6, 182, 164, .11);
   --ring1: #12C9A6;
   --ring2: #FFC93C;
   --pop: #FF4D8D;
@@ -12,6 +14,9 @@
   --neutral-bg3: rgba(0, 0, 0, .04);
   --divider: rgba(0, 0, 0, .07);
   --switch-off: rgba(0, 0, 0, .14);
+  --neutral-hover: rgba(0, 0, 0, .08);
+  --danger: #CE3C4A;
+  --danger-soft: rgba(206, 60, 74, .1);
 }
 
 * {
@@ -32,12 +37,16 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+button, input {
+  font: inherit;
+}
+
 #app {
   display: flex;
   align-items: flex-start;
   justify-content: center;
   min-height: 100vh;
-  padding: 20px;
+  padding: 18px;
   background: transparent;
 }
 

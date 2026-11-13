@@ -1,312 +1,224 @@
+import { computed, reactive, shallowRef } from 'vue'
 import { defineStore } from 'pinia'
-import { ref, computed, watch } from 'vue'
+import { resolveSelectedMinutes } from './timer-policy.mjs'
+
+const FIXED_PRESETS = Object.freeze([20, 60, 120])
 
 export const useTimerStore = defineStore('timer', () => {
-  const mode = ref('countdown') // 'countdown' | 'targetTime'
-  const status = ref('idle') // 'idle' | 'running' | 'paused' | 'finished'
-  const durationMs = ref(25 * 60 * 1000) // 倒计时模式设定时长
-  const targetTime = ref('') // 指定时间模式目标时刻 HH:MM
-  const remainingMs = ref(25 * 60 * 1000)
-  const pinnedOnTop = ref(true)
-  const autoShutdown = ref(false)
-  const todayFocusMs = ref(0)
-  const totalFocusMs = ref(0)
+  const active = shallowRef(false)
+  const durationMinutes = shallowRef(60)
+  const deadlineAt = shallowRef(null)
+  const remainingMs = shallowRef(60 * 60_000)
+  const selectedMinutes = shallowRef(60)
+  const customPresets = shallowRef([])
+  const openAtLogin = shallowRef(true)
+  const busy = shallowRef(false)
+  const dryRun = shallowRef(false)
+  const errorMessage = shallowRef('')
+  const operationState = reactive({ initialized: false })
 
-  let intervalId = null
-  let lastTick = 0
+  let tickTimer = null
+  let unsubscribeState = null
 
-  const countdownPresets = [
-    { label: '25', unit: '分钟', ms: 25 * 60 * 1000 },
-    { label: '45', unit: '分钟', ms: 45 * 60 * 1000 },
-    { label: '60', unit: '分钟', ms: 60 * 60 * 1000 }
-  ]
-
-  const targetPresets = [
-    { label: '12:00', unit: '午休', time: '12:00' },
-    { label: '18:00', unit: '下班', time: '18:00' }
-  ]
-
-  const selectedPreset = ref(0)
-
+  const allPresets = computed(() => [...FIXED_PRESETS, ...customPresets.value])
+  const displayRemainingMs = computed(() => active.value ? remainingMs.value : selectedMinutes.value * 60_000)
   const formattedTime = computed(() => {
-    const ms = Math.max(0, remainingMs.value)
-    const totalSec = Math.floor(ms / 1000)
-    const h = Math.floor(totalSec / 3600)
-    const m = Math.floor((totalSec % 3600) / 60)
-    const s = totalSec % 60
-    const pad = (n) => String(n).padStart(2, '0')
-    if (h > 0) return `${pad(h)}:${pad(m)}:${pad(s)}`
-    return `${pad(m)}:${pad(s)}`
+    const totalSeconds = Math.max(0, Math.ceil(displayRemainingMs.value / 1000))
+    const hours = Math.floor(totalSeconds / 3600)
+    const minutes = Math.floor((totalSeconds % 3600) / 60)
+    const seconds = totalSeconds % 60
+    const pad = (value) => String(value).padStart(2, '0')
+    return hours > 0 ? `${pad(hours)}:${pad(minutes)}:${pad(seconds)}` : `${pad(minutes)}:${pad(seconds)}`
   })
-
-  const hasHours = computed(() => {
-    return Math.floor(Math.max(0, remainingMs.value) / 1000 / 3600) > 0
-  })
-
+  const hasHours = computed(() => displayRemainingMs.value >= 60 * 60_000)
   const progress = computed(() => {
-    if (mode.value === 'countdown') {
-      if (durationMs.value === 0) return 0
-      return 1 - (remainingMs.value / durationMs.value)
-    } else {
-      const target = getTargetMs()
-      const now = Date.now()
-      const total = target - (target - getRemainingForTarget())
-      if (total <= 0) return 1
-      return 1 - (remainingMs.value / total)
-    }
+    if (!active.value || durationMinutes.value <= 0) return 0
+    return Math.min(1, Math.max(0, 1 - remainingMs.value / (durationMinutes.value * 60_000)))
+  })
+  const statusText = computed(() => active.value ? '关机倒计时中' : '自动关机已取消')
+  const detailText = computed(() => {
+    if (errorMessage.value) return errorMessage.value
+    if (active.value) return `电脑将在 ${formattedTime.value} 后自动关机`
+    return `已选 ${selectedMinutes.value} 分钟，点击下方按钮开始`
   })
 
-  const statusLabel = computed(() => {
-    if (status.value === 'finished') return '已完成'
-    if (mode.value === 'countdown') return '倒计时中'
-    return `距 ${targetTime.value}`
-  })
-
-  const modeLabel = computed(() => {
-    if (mode.value === 'countdown') {
-      const totalMin = Math.round(durationMs.value / 60000)
-      const remainMin = Math.ceil(remainingMs.value / 60000)
-      return `已设 ${totalMin} 分钟 · 剩 ${remainMin} 分`
-    } else {
-      const ms = remainingMs.value
-      const totalMin = Math.floor(ms / 60000)
-      const h = Math.floor(totalMin / 60)
-      const m = totalMin % 60
-      const timeStr = h > 0 ? `${h} 小时 ${m} 分` : `${m} 分`
-      return `目标 ${targetTime.value} · 还剩 ${timeStr}`
-    }
-  })
-
-  const miniTimeLabel = computed(() => {
-    const ms = remainingMs.value
-    const totalMin = Math.floor(ms / 60000)
-    const h = Math.floor(totalMin / 60)
-    const m = totalMin % 60
-    if (h > 0) return `还剩 ${h}h${m}m`
-    return `还剩 ${m} 分钟`
-  })
-
-  function getTargetMs() {
-    if (!targetTime.value) return Date.now()
-    const [h, m] = targetTime.value.split(':').map(Number)
-    const now = new Date()
-    const target = new Date(now.getFullYear(), now.getMonth(), now.getDate(), h, m, 0)
-    if (target.getTime() <= now.getTime()) target.setDate(target.getDate() + 1)
-    return target.getTime()
-  }
-
-  function getRemainingForTarget() {
-    return Math.max(0, getTargetMs() - Date.now())
-  }
-
-  function setCountdown(ms, presetIdx) {
-    durationMs.value = ms
-    remainingMs.value = ms
-    selectedPreset.value = presetIdx
-    status.value = 'idle'
-    stopInterval()
-  }
-
-  function setTarget(time, presetIdx) {
-    targetTime.value = time
-    remainingMs.value = getRemainingForTarget()
-    selectedPreset.value = presetIdx
-    status.value = 'idle'
-    stopInterval()
-  }
-
-  function setCustomCountdown(minutes) {
-    const ms = minutes * 60 * 1000
-    durationMs.value = ms
-    remainingMs.value = ms
-    selectedPreset.value = -1
-    status.value = 'idle'
-    stopInterval()
-  }
-
-  function setCustomTarget(time) {
-    targetTime.value = time
-    remainingMs.value = getRemainingForTarget()
-    selectedPreset.value = -1
-    status.value = 'idle'
-    stopInterval()
-  }
-
-  function toggleMode(m) {
-    mode.value = m
-    status.value = 'idle'
-    selectedPreset.value = 0
-    stopInterval()
-    if (m === 'countdown') {
-      durationMs.value = countdownPresets[0].ms
-      remainingMs.value = countdownPresets[0].ms
-    } else {
-      targetTime.value = targetPresets[0].time
-      remainingMs.value = getRemainingForTarget()
-    }
-  }
-
-  function start() {
-    if (status.value === 'finished') return
-    status.value = 'running'
-    lastTick = Date.now()
-    startInterval()
-    if (autoShutdown.value) scheduleShutdownNow()
-  }
-
-  function pause() {
-    status.value = 'paused'
-    stopInterval()
-    if (autoShutdown.value) cancelShutdownNow()
-  }
-
-  function togglePlayPause() {
-    if (status.value === 'running') pause()
-    else if (status.value === 'finished') reset()
-    else start()
-  }
-
-  function reset() {
-    stopInterval()
-    status.value = 'idle'
-    if (autoShutdown.value) cancelShutdownNow()
-    if (mode.value === 'countdown') {
-      remainingMs.value = durationMs.value
-    } else {
-      remainingMs.value = getRemainingForTarget()
-    }
+  function applyShutdownState(state) {
+    active.value = state.active === true
+    durationMinutes.value = Number.isInteger(state.durationMinutes) ? state.durationMinutes : selectedMinutes.value
+    selectedMinutes.value = resolveSelectedMinutes({ active: active.value, availablePresets: allPresets.value, planMinutes: durationMinutes.value, selectedMinutes: selectedMinutes.value })
+    deadlineAt.value = state.deadlineAt ?? null
+    remainingMs.value = active.value ? Math.max(0, state.remainingMs ?? deadlineAt.value - Date.now()) : 0
   }
 
   function tick() {
-    const now = Date.now()
-    const delta = now - lastTick
-    lastTick = now
-
-    if (mode.value === 'targetTime') {
-      remainingMs.value = getRemainingForTarget()
-    } else {
-      remainingMs.value = Math.max(0, remainingMs.value - delta)
-    }
-
-    // 累计专注时间
-    if (status.value === 'running') {
-      todayFocusMs.value += delta
-      totalFocusMs.value += delta
-    }
-
-    if (remainingMs.value <= 0) {
-      onFinish()
-    }
-
-    syncToMini()
-  }
-
-  function onFinish() {
-    status.value = 'finished'
-    stopInterval()
-    if (window.electronAPI) {
-      window.electronAPI.showNotification('时间管理', '时间到！休息一下吧 🎉')
+    if (!active.value || !deadlineAt.value) return
+    remainingMs.value = Math.max(0, deadlineAt.value - Date.now())
+    if (remainingMs.value === 0) {
+      active.value = false
+      if (!allPresets.value.includes(selectedMinutes.value)) selectedMinutes.value = 60
     }
   }
 
-  function scheduleShutdownNow() {
-    const seconds = Math.ceil(remainingMs.value / 1000)
-    if (seconds > 0 && window.electronAPI) {
-      window.electronAPI.scheduleShutdown(seconds)
+  async function initialize() {
+    if (operationState.initialized) return
+    operationState.initialized = true
+    tickTimer = setInterval(tick, 250)
+
+    if (!window.electronAPI) {
+      dryRun.value = true
+      return
     }
-  }
 
-  function cancelShutdownNow() {
-    if (window.electronAPI) window.electronAPI.cancelShutdown()
-  }
-
-  function toggleAutoShutdown() {
-    autoShutdown.value = !autoShutdown.value
-    if (autoShutdown.value) {
-      if (status.value === 'running') scheduleShutdownNow()
-    } else {
-      cancelShutdownNow()
-    }
-  }
-
-  function startInterval() {
-    stopInterval()
-    intervalId = setInterval(tick, 200)
-  }
-
-  function stopInterval() {
-    if (intervalId) {
-      clearInterval(intervalId)
-      intervalId = null
-    }
-  }
-
-  function syncToMini() {
-    if (window.electronAPI) {
-      window.electronAPI.sendTimerState({
-        mode: mode.value,
-        status: status.value,
-        remainingMs: remainingMs.value,
-        durationMs: durationMs.value,
-        formattedTime: formattedTime.value,
-        hasHours: hasHours.value,
-        statusLabel: statusLabel.value,
-        miniTimeLabel: miniTimeLabel.value,
-        progress: progress.value
-      })
-    }
-  }
-
-  function loadStats() {
+    busy.value = true
     try {
-      const saved = localStorage.getItem('focuspop-stats')
-      if (saved) {
-        const data = JSON.parse(saved)
-        const today = new Date().toDateString()
-        if (data.date === today) {
-          todayFocusMs.value = data.todayFocusMs || 0
-        }
-        totalFocusMs.value = data.totalFocusMs || 0
-      }
-    } catch {}
-  }
-
-  function saveStats() {
-    localStorage.setItem('focuspop-stats', JSON.stringify({
-      date: new Date().toDateString(),
-      todayFocusMs: todayFocusMs.value,
-      totalFocusMs: totalFocusMs.value
-    }))
-  }
-
-  watch([todayFocusMs, totalFocusMs], saveStats, { deep: true })
-
-  function formatDuration(ms) {
-    const totalMin = Math.floor(ms / 60000)
-    const h = Math.floor(totalMin / 60)
-    const m = totalMin % 60
-    if (h > 0) return `${h}h ${m}m`
-    return `${m}m`
-  }
-
-  function listenMiniActions() {
-    if (window.electronAPI) {
-      window.electronAPI.onMiniAction((action) => {
-        if (action === 'togglePlayPause') togglePlayPause()
-      })
+      const appState = await window.electronAPI.getAppState()
+      applyShutdownState(appState.shutdown)
+      customPresets.value = appState.customPresets
+      openAtLogin.value = appState.openAtLogin
+      dryRun.value = appState.dryRun
+      unsubscribeState = window.electronAPI.onShutdownStateChanged(applyShutdownState)
+    } catch (error) {
+      errorMessage.value = error.message
+    } finally {
+      busy.value = false
     }
   }
 
-  loadStats()
+  function dispose() {
+    if (tickTimer) clearInterval(tickTimer)
+    if (unsubscribeState) unsubscribeState()
+    tickTimer = null
+    unsubscribeState = null
+    operationState.initialized = false
+  }
+
+  async function schedule(minutes) {
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) {
+      errorMessage.value = '关机时长必须是 1 到 1440 之间的整数分钟'
+      return false
+    }
+
+    busy.value = true
+    errorMessage.value = ''
+    selectedMinutes.value = minutes
+    try {
+      if (!window.electronAPI) {
+        applyShutdownState({ active: true, durationMinutes: minutes, deadlineAt: Date.now() + minutes * 60_000, remainingMs: minutes * 60_000 })
+        return true
+      }
+      const result = await window.electronAPI.scheduleShutdown(minutes)
+      applyShutdownState(result.state)
+      if (!result.ok) errorMessage.value = result.error
+      return result.ok
+    } catch (error) {
+      errorMessage.value = error.message
+      return false
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function cancel() {
+    busy.value = true
+    errorMessage.value = ''
+    try {
+      if (!window.electronAPI) {
+        applyShutdownState({ active: false, durationMinutes: selectedMinutes.value, deadlineAt: null, remainingMs: 0 })
+        return
+      }
+      const result = await window.electronAPI.cancelShutdown()
+      applyShutdownState(result.state)
+      if (!result.ok) errorMessage.value = result.error
+    } catch (error) {
+      errorMessage.value = error.message
+    } finally {
+      if (!active.value && !allPresets.value.includes(selectedMinutes.value)) selectedMinutes.value = 60
+      busy.value = false
+    }
+  }
+
+  async function toggleCurrentPlan() {
+    if (active.value) await cancel()
+    else await schedule(selectedMinutes.value)
+  }
+
+  async function setOpenAtLogin(enabled) {
+    busy.value = true
+    errorMessage.value = ''
+    try {
+      if (!window.electronAPI) {
+        openAtLogin.value = enabled
+        return
+      }
+      const result = await window.electronAPI.setOpenAtLogin(enabled)
+      openAtLogin.value = result.openAtLogin
+      if (!result.ok) errorMessage.value = result.error
+    } catch (error) {
+      errorMessage.value = error.message
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function addCustomPreset(minutes) {
+    errorMessage.value = ''
+    if (!window.electronAPI) {
+      if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440 || allPresets.value.includes(minutes)) {
+        errorMessage.value = '请输入 1 到 1440 之间且未重复的整数分钟'
+        return false
+      }
+      customPresets.value = [...customPresets.value, minutes]
+      selectedMinutes.value = minutes
+      return true
+    }
+
+    const result = await window.electronAPI.addCustomPreset(minutes)
+    customPresets.value = result.customPresets
+    if (result.ok) selectedMinutes.value = minutes
+    if (!result.ok) errorMessage.value = result.error
+    return result.ok
+  }
+
+  function clearError() {
+    errorMessage.value = ''
+  }
+
+  async function removeCustomPreset(minutes) {
+    errorMessage.value = ''
+    if (!window.electronAPI) {
+      customPresets.value = customPresets.value.filter((value) => value !== minutes)
+    } else {
+      const result = await window.electronAPI.removeCustomPreset(minutes)
+      customPresets.value = result.customPresets
+      if (!result.ok) errorMessage.value = result.error
+    }
+
+    if (!active.value && selectedMinutes.value === minutes) selectedMinutes.value = 60
+  }
 
   return {
-    mode, status, durationMs, targetTime, remainingMs,
-    pinnedOnTop, autoShutdown,
-    todayFocusMs, totalFocusMs,
-    countdownPresets, targetPresets, selectedPreset,
-    formattedTime, hasHours, progress, statusLabel, modeLabel, miniTimeLabel,
-    setCountdown, setTarget, setCustomCountdown, setCustomTarget,
-    toggleMode, start, pause, togglePlayPause, reset, toggleAutoShutdown,
-    formatDuration, syncToMini, listenMiniActions
+    active,
+    addCustomPreset,
+    allPresets,
+    busy,
+    cancel,
+    clearError,
+    customPresets,
+    detailText,
+    dispose,
+    dryRun,
+    errorMessage,
+    FIXED_PRESETS,
+    formattedTime,
+    hasHours,
+    initialize,
+    openAtLogin,
+    progress,
+    removeCustomPreset,
+    schedule,
+    selectedMinutes,
+    setOpenAtLogin,
+    statusText,
+    toggleCurrentPlan
   }
 })
